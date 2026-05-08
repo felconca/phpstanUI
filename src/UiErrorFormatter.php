@@ -2,100 +2,132 @@
 
 namespace PhpstanUi;
 
+use PHPStan\Analyser\Error;
 use PHPStan\Command\AnalysisResult;
 use PHPStan\Command\ErrorFormatter\ErrorFormatter;
-use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 
 class UiErrorFormatter implements ErrorFormatter
 {
-    /**
-     * @param AnalysisResult $analysisResult
-     * @param OutputInterface $output
-     * @return int
-     */
-    public function formatErrors($analysisResult, $output)
+    /** @var int */
+    private $port;
+
+    /** @var string */
+    private $host;
+
+    public function __construct(int $port = 8742, string $host = 'localhost')
     {
-        // Build JSON payload
-        $files = array();
+        $this->port = $port;
+        $this->host = $host;
+    }
+
+    public function formatErrors(
+        AnalysisResult $analysisResult,
+        OutputInterface $output
+    ): int {
+        $files    = [];
+        $byLevel  = ['error' => 0, 'warning' => 0];
+
         foreach ($analysisResult->getFileSpecificErrors() as $error) {
             $file = $error->getFile();
+
             if (!isset($files[$file])) {
-                $files[$file] = array('errors' => 0, 'messages' => array());
+                $files[$file] = [
+                    'errors'   => 0,
+                    'messages' => [],
+                ];
             }
+
             $files[$file]['errors']++;
-            $files[$file]['messages'][] = array(
-                'message'   => $error->getMessage(),
-                'line'      => $error->getLine(),
-                'ignorable' => $error->canBeIgnored(),
-                'tip'       => $error->getTip(),
-            );
+
+            $tip = null;
+            if (method_exists($error, 'getTip')) {
+                $tip = $error->getTip();
+            }
+
+            $identifier = null;
+            if (method_exists($error, 'getIdentifier')) {
+                $identifier = $error->getIdentifier();
+            }
+
+            $files[$file]['messages'][] = [
+                'message'    => $error->getMessage(),
+                'line'       => $error->getLine(),
+                'ignorable'  => $error->canBeIgnored(),
+                'tip'        => $tip,
+                'identifier' => $identifier,
+            ];
+
+            $byLevel['error']++;
         }
 
-        $payload = array(
-            'totals' => array(
-                'errors'      => $analysisResult->getTotalErrorsCount(),
-                'file_errors' => count($analysisResult->getFileSpecificErrors()),
-            ),
-            'files'  => $files,
-            'errors' => array_map(function ($e) {
-                return $e->getMessage();
-            }, $analysisResult->getNotFileSpecificErrors()),
-        );
+        $notFileSpecific = [];
+        foreach ($analysisResult->getNotFileSpecificErrors() as $err) {
+            $notFileSpecific[] = is_string($err) ? $err : $err->getMessage();
+            $byLevel['warning']++;
+        }
 
-        // Write to temp file
-        $tmpFile = sys_get_temp_dir() . '/phpstan-ui-result.json';
-        file_put_contents($tmpFile, json_encode($payload));
+        $payload = [
+            'totals' => [
+                'errors'       => $analysisResult->getTotalErrorsCount(),
+                'file_errors'  => count($analysisResult->getFileSpecificErrors()),
+                'files'        => count($files),
+            ],
+            'by_level'  => $byLevel,
+            'files'     => $files,
+            'errors'    => $notFileSpecific,
+            'generated' => date('Y-m-d H:i:s'),
+        ];
 
-        // Pick a port
-        $port = 8742;
+        $tmpFile = $this->getTmpFile();
+        file_put_contents($tmpFile, json_encode($payload, JSON_PRETTY_PRINT));
 
-        $output->writeln('<info>PHPStan UI running at http://localhost:' . $port . '</info>');
-        $output->writeln('<comment>Press Ctrl+C to stop.</comment>');
+        $url = "http://{$this->host}:{$this->port}";
 
-        // Open browser (cross-platform)
-        $this->openBrowser('http://localhost:' . $port);
+        $output->writeln('');
+        $output->writeln("<info>┌─────────────────────────────────────────┐</info>");
+        $output->writeln("<info>│        PHPStan UI is ready               │</info>");
+        $output->writeln("<info>│  {$url}  │</info>");
+        $output->writeln("<info>│  Press Ctrl+C to stop the server.        │</info>");
+        $output->writeln("<info>└─────────────────────────────────────────┘</info>");
+        $output->writeln('');
 
-        // Start built-in PHP server
-        $serverRoot = dirname(__DIR__) . '/server';
-        $routerFile = $serverRoot . '/router.php';
-
-        passthru(
-            PHP_BINARY . " -S localhost:{$port} -t " . escapeshellarg($serverRoot) . ' ' . escapeshellarg($routerFile)
-        );
+        $this->openBrowser($url);
+        $this->startServer();
 
         return $analysisResult->getTotalErrorsCount() > 0 ? 1 : 0;
     }
 
-    /**
-     * @param string $url
-     * @return void
-     */
-    private function openBrowser($url)
+    private function getTmpFile(): string
     {
-        if (defined('PHP_OS_FAMILY')) {
-            $osFamily = PHP_OS_FAMILY;
-        } else {
-            // PHP <7.2 compatibility: fallback detection
-            if (stripos(PHP_OS, 'WIN') === 0) {
-                $osFamily = 'Windows';
-            } elseif (stripos(PHP_OS, 'DAR') === 0) {
-                $osFamily = 'Darwin';
-            } else {
-                $osFamily = 'Linux';
-            }
-        }
+        return sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'phpstan-ui-result.json';
+    }
 
-        if ($osFamily === 'Windows') {
-            if (function_exists('popen')) {
-                popen("start " . escapeshellarg($url), 'r');
-            } else {
-                exec("start " . escapeshellarg($url));
-            }
-        } elseif ($osFamily === 'Darwin') {
-            exec("open " . escapeshellarg($url));
+    private function startServer(): void
+    {
+        $serverRoot = __DIR__ . '/../server';
+        $routerFile = $serverRoot . '/router.php';
+        $tmpFile    = $this->getTmpFile();
+
+        // Pass tmp file path as env var so router.php can find it
+        putenv('PHPSTAN_UI_RESULT=' . $tmpFile);
+
+        passthru(
+            PHP_BINARY
+            . ' -S ' . escapeshellarg($this->host . ':' . $this->port)
+            . ' -t ' . escapeshellarg($serverRoot)
+            . ' ' . escapeshellarg($routerFile)
+        );
+    }
+
+    private function openBrowser(string $url): void
+    {
+        if (PHP_OS_FAMILY === 'Windows') {
+            popen('start ' . escapeshellarg($url), 'r');
+        } elseif (PHP_OS_FAMILY === 'Darwin') {
+            exec('open ' . escapeshellarg($url));
         } else {
-            exec("xdg-open " . escapeshellarg($url));
+            exec('xdg-open ' . escapeshellarg($url) . ' > /dev/null 2>&1 &');
         }
     }
 }
